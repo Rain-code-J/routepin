@@ -5,6 +5,8 @@ import contextlib
 import os
 import socket
 import socketserver
+import ssl
+import tempfile
 import subprocess
 import threading
 from pathlib import Path
@@ -36,6 +38,12 @@ class Upstream(socketserver.StreamRequestHandler):
         if b"/denied" in start:
             self.wfile.write(b"HTTP/1.1 407 Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n")
         elif start.startswith(b"CONNECT "):
+            if b":9443 " in start and self.server.tls:
+                self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                with self.server.tls.wrap_socket(self.request, server_side=True) as secure:
+                    assert secure.recv(1024).startswith(b"GET /over-tls ")
+                    secure.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nSecure")
+                return
             if b":444 " in start:
                 self.wfile.write(b"HTTP/1.1 403 Denied\r\n\r\n")
                 return
@@ -63,12 +71,13 @@ def send(port, header, body=b""):
 
 
 @contextlib.contextmanager
-def fixtures():
+def fixtures(tls=None):
     with contextlib.ExitStack() as stack:
         ports = []
         for label in [b"A", b"B"]:
             server = stack.enter_context(socketserver.ThreadingTCPServer((LOOPBACK, 0), Upstream))
             server.label = label
+            server.tls = tls
             ports.append(server.server_address[1])
             threading.Thread(target=server.serve_forever, daemon=True).start()
             stack.callback(server.shutdown)
@@ -121,7 +130,32 @@ def test(port):
     print("PASS  HTTP / CONNECT / Basic auth / rejection / streaming / concurrency / log redaction")
 
 
+def verify_tls(port, cert):
+    client = ssl.create_default_context(cafile=str(cert))
+    with socket.create_connection((LOOPBACK, port), timeout=6) as sock:
+        sock.sendall(b"CONNECT 192.0.2.33:9443 HTTP/1.1\r\nHost: 192.0.2.33:9443\r\n\r\n")
+        header = b"HTTP/1.1 200 Connection Established\r\n\r\n"
+        assert sock.recv(len(header), socket.MSG_WAITALL) == header
+        with client.wrap_socket(sock, server_hostname="192.0.2.33") as secure:
+            secure.sendall(b"GET /over-tls HTTP/1.1\r\nHost: 192.0.2.33\r\n\r\n")
+            assert read_all(secure).endswith(b"Secure")
+    print("PASS  HTTPS through authenticated CONNECT with client-side certificate validation")
+
+
 if __name__ == "__main__":
     assert Path(".build/Fixture").exists()
-    with fixtures() as listen_port:
-        test(listen_port)
+    with tempfile.TemporaryDirectory(prefix="RoutePinTLS-") as directory:
+        # One-off loopback certificate, trusted only by this test's client.
+        root = Path(directory)
+        cert, key = root / "cert.pem", root / "key.pem"
+        config = root / "req.cnf"
+        config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=server\n"
+                          "[dn]\n[server]\nsubjectAltName=IP:192.0.2.33\n")
+        subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048",
+                        "-config", str(config), "-nodes", "-days", "1", "-subj", "/CN=RoutePinFixture",
+                        "-keyout", str(key), "-out", str(cert)], check=True, stderr=subprocess.PIPE)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        with fixtures(context) as listen_port:
+            test(listen_port)
+            verify_tls(listen_port, cert)
